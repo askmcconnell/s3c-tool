@@ -381,6 +381,20 @@ function s3c_require_admin(): bool|WP_Error {
     return true;
 }
 
+// True when the request carries the queue secret in the X-S3C-Secret header.
+// Header only (never the URL, which ends up in access logs). Fails closed if
+// no secret is configured.
+function s3c_has_header_secret(WP_REST_Request $req): bool {
+    $stored = (string) get_option('s3c_process_secret', '');
+    $given  = (string) $req->get_header('X-S3C-Secret');
+    return $stored !== '' && hash_equals($stored, $given);
+}
+
+// Pi nightly sync: the queue secret does not expire, unlike login tokens
+function s3c_require_admin_or_secret(WP_REST_Request $req): bool|WP_Error {
+    return s3c_has_header_secret($req) ? true : s3c_require_admin();
+}
+
 // Allows Bearer-authenticated users OR a valid short-lived report token
 function s3c_require_auth_or_rtoken(WP_REST_Request $req): bool|WP_Error {
     if (is_user_logged_in()) return true;
@@ -521,7 +535,7 @@ add_action('rest_api_init', function () {
     register_rest_route($ns, '/admin/reference/import', [
         'methods'             => 'POST',
         'callback'            => 's3c_api_admin_import_reference',
-        'permission_callback' => 's3c_require_admin',
+        'permission_callback' => 's3c_require_admin_or_secret',
     ]);
     register_rest_route($ns, '/admin/jobs', [
         'methods'             => 'GET',
@@ -1167,6 +1181,21 @@ function s3c_lookup_reference(string $name, string $vendor, string $version): ?a
         "SELECT * FROM {$wpdb->prefix}s3c_reference WHERE lookup_key = %s",
         $key
     ), ARRAY_A);
+
+    // The Pi strips trailing versions/edition words before building its key
+    // (normalize_product_name in svrt_agent.py), so retry with the same rules.
+    if (!$ref) {
+        $norm = preg_replace('/\s+\d[\d.x-]*$/', '', trim($name));
+        $norm = trim(preg_replace('/\s+(CE|EE|SE|Pro|Enterprise|Community|Edition)$/i', '', $norm));
+        if ($norm !== '' && $norm !== $name) {
+            $low = mb_strtolower($norm, 'UTF-8');
+            $raw = mb_strtolower(trim($vendor), 'UTF-8') . ':' . $low . ':' . $major;
+            $ref = $wpdb->get_row($wpdb->prepare(
+                "SELECT * FROM {$wpdb->prefix}s3c_reference WHERE lookup_key = %s",
+                substr(hash('sha256', $raw), 0, 16) . ':' . mb_substr($low, 0, 40, 'UTF-8')
+            ), ARRAY_A);
+        }
+    }
 
     // Fuzzy fallback: same software name, pick the closest major version.
     // Without ORDER BY the old query returned a random row — e.g. 7-Zip 25 would
@@ -2132,7 +2161,7 @@ function s3c_api_unknown_software(WP_REST_Request $req): void {
 function s3c_api_reenrich(WP_REST_Request $req): WP_REST_Response {
     $secret = sanitize_text_field($req->get_param('secret') ?? '');
     $stored = get_option('s3c_process_secret', '');
-    if ($stored && $secret !== $stored) {
+    if ($stored && $secret !== $stored && !s3c_has_header_secret($req)) {
         return new WP_REST_Response(['error' => 'Forbidden'], 403);
     }
 
@@ -2145,13 +2174,20 @@ function s3c_api_reenrich(WP_REST_Request $req): WP_REST_Response {
     // ORDER BY RAND() ensures each run samples different rows so the entire
     // table is covered over multiple calls rather than always hitting the
     // same leading rows that MySQL returns without an explicit order.
+    // With after_id the caller walks the table in id order (Pi nightly sync),
+    // passing back last_id until checked is 0.
+    $after    = $req->get_param('after_id');
+    $where_id = $after !== null ? 'AND ir.id > ' . (int) $after : '';
+    $order    = $after !== null ? 'ir.id' : 'RAND()';
+    $last_id  = (int) $after;
     $rows = $wpdb->get_results(
         "SELECT ir.id, ir.software_name, ir.vendor, ir.version
          FROM {$wpdb->prefix}s3c_inventory_rows ir
          INNER JOIN {$wpdb->prefix}s3c_upload_jobs j ON ir.job_id = j.id
          WHERE ir.eol_status = 'unknown'
            AND j.status = 'complete'
-         ORDER BY RAND()
+           $where_id
+         ORDER BY $order
          LIMIT $batch",
         ARRAY_A
     );
@@ -2164,6 +2200,7 @@ function s3c_api_reenrich(WP_REST_Request $req): WP_REST_Response {
 
         $result = s3c_lookup_reference($row['software_name'], $row['vendor'], $row['version']);
         $updated++;
+        $last_id = (int) $row['id'];
 
         if ($result && $result['eol_status'] !== 'unknown') {
             $wpdb->update(
@@ -2194,6 +2231,7 @@ function s3c_api_reenrich(WP_REST_Request $req): WP_REST_Response {
 
     return new WP_REST_Response([
         'checked'   => $updated,
+        'last_id'   => $last_id,
         'resolved'  => $resolved,
         'remaining' => $remaining,
         'elapsed'   => round(microtime(true) - $start, 2),
