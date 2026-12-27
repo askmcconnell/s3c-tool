@@ -121,6 +121,14 @@ CONF_COMMUNITY      = 90   # GitHub YAML community entries
 TTL_EOL_FACT    = 90
 TTL_SUPPORTED   = 14
 TTL_UNKNOWN     = 3
+CVE_RECHECK_DAYS = 30   # refresh NVD CVE counts older than this
+
+# Consecutive items with no answer from ANY LLM before a run stops itself
+MAX_LLM_OUTAGE  = 3
+
+
+class LLMOutage(Exception):
+    """Every LLM call failed (no response) — distinct from 'answered: unknown'."""
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -1197,6 +1205,9 @@ def run_consensus(vendor, product, version, platform, conn=None):
                 log.warning("Consensus worker %s raised: %s", name, e)
                 results[name] = None
 
+    if not any(results.values()):
+        raise LLMOutage(product)
+
     valid = {name: r for name, r in results.items() if r and r.get('eol_status') not in ('unknown', None)}
     if not valid:
         log.info("Consensus: all LLMs returned unknown for %s", product)
@@ -1299,7 +1310,12 @@ def resolve(conn, vendor, product, version, platform='linux', force=False):
         return result
 
     # Step 3: Multi-LLM consensus (Claude + GPT-4o-mini + Gemini Flash in parallel)
-    result = run_consensus(vendor, product_norm, version, platform, conn=conn)
+    try:
+        result = run_consensus(vendor, product_norm, version, platform, conn=conn)
+    except LLMOutage:
+        log.error("All LLMs failed for %s — nothing saved", product_norm)
+        return {'eol_status': 'unknown', 'confidence': 0, 'source': 'none',
+                'notes': 'All LLM providers failed'}
     if result:
         save_result(conn, vendor, product_norm, version, platform, result)
         return result
@@ -1378,12 +1394,67 @@ def import_csv(conn, csv_path, batch_size=100):
 
 # ── Research Run ──────────────────────────────────────────────────────────────
 
+def requeue_expired(conn, max_items=300):
+    """
+    Recheck job: put expired reference rows back into the research queue, oldest
+    checked first. Runs at priority 8 so new scan items (priority 5) go first.
+    github-yaml/manual rows are skipped — the nightly YAML sync refreshes those.
+    """
+    rows = conn.execute("""
+        SELECT r.lookup_key, r.software_name, r.vendor, r.version, r.platform
+        FROM s3c_reference r
+        LEFT JOIN s3c_research_queue q ON q.lookup_key = r.lookup_key
+        WHERE r.expires_at < ?
+          AND COALESCE(r.source, '') NOT IN ('github-yaml', 'manual')
+          AND COALESCE(q.status, 'done') NOT IN ('pending', 'in_progress')
+        ORDER BY r.checked_at ASC
+    """, (datetime.utcnow().isoformat(),)).fetchall()
+
+    due    = [r for r in rows if r['software_name'] and not is_proprietary(r['software_name'])]
+    waiting = conn.execute(
+        "SELECT COUNT(*) FROM s3c_research_queue WHERE status='pending' AND priority=8"
+    ).fetchone()[0]
+    batch  = due[:max(0, max_items - waiting)]   # never let rechecks pile up
+    for r in batch:
+        conn.execute("""
+            INSERT INTO s3c_research_queue
+                (lookup_key, software_name, vendor, version, platform, priority)
+            VALUES (?,?,?,?,?,8)
+            ON CONFLICT(lookup_key) DO UPDATE SET
+                status='pending', priority=8, attempts=0
+        """, (r['lookup_key'], r['software_name'], r['vendor'] or '',
+              r['version'] or '', r['platform'] or 'unknown'))
+    conn.commit()
+    log.info("Recheck: %d expired rows due, %d requeued, %d already waiting",
+             len(due), len(batch), waiting)
+    return len(batch)
+
+
+def keep_existing(conn, vendor, product, version):
+    """
+    A recheck that finds nothing must not erase a known answer. If this row
+    already has a real status, keep it and just push the next check out.
+    """
+    cur = conn.execute("""
+        UPDATE s3c_reference SET expires_at=?
+        WHERE lookup_key=? AND eol_status NOT IN ('unknown', '')
+    """, ((datetime.utcnow() + timedelta(days=TTL_SUPPORTED)).isoformat(),
+          make_lookup_key(vendor, product, version)))
+    conn.commit()
+    return cur.rowcount > 0
+
+
 def run_research(conn, max_items=200, delay_sec=0.5):
     """
     Process pending items from the research queue.
     Runs endoflife.date first (free), then multi-LLM consensus as fallback.
     """
     log.info("Starting research run (max=%d items)", max_items)
+
+    # Reclaim items left behind by an interrupted run (cron holds a lock, so no
+    # other research run can own them)
+    conn.execute("UPDATE s3c_research_queue SET status='pending' WHERE status='in_progress'")
+    conn.commit()
 
     items = conn.execute("""
         SELECT * FROM s3c_research_queue
@@ -1399,6 +1470,8 @@ def run_research(conn, max_items=200, delay_sec=0.5):
     api_calls = 0
     resolved  = 0
     unknown   = 0
+    kept      = 0
+    outages   = 0
 
     for item in items:
         key      = item['lookup_key']
@@ -1468,7 +1541,18 @@ def run_research(conn, max_items=200, delay_sec=0.5):
         # Step 3: Multi-LLM consensus (Claude + OpenAI + Gemini in parallel)
         if item['attempts'] <= 2:
             api_calls += 1
-            result = run_consensus(vendor, product, version, platform, conn=conn)
+            try:
+                result = run_consensus(vendor, product, version, platform, conn=conn)
+                outages = 0
+            except LLMOutage:
+                # No provider answered — not evidence of 'unknown'. Retry next run.
+                conn.execute("UPDATE s3c_research_queue SET status='pending', attempts=0 WHERE lookup_key=?", (key,))
+                conn.commit()
+                outages += 1
+                if outages >= MAX_LLM_OUTAGE:
+                    log.error("All LLMs failing — stopping run; items stay pending")
+                    break
+                continue
             if result:
                 save_result(conn, vendor, product, version, platform, result)
                 conn.execute("UPDATE s3c_research_queue SET status='done' WHERE lookup_key=?", (key,))
@@ -1477,7 +1561,13 @@ def run_research(conn, max_items=200, delay_sec=0.5):
                 time.sleep(delay_sec)
                 continue
 
-        # Unknown — mark done with unknown status
+        # Unknown — keep a previously known answer, otherwise record unknown
+        if keep_existing(conn, vendor, product, version):
+            conn.execute("UPDATE s3c_research_queue SET status='done' WHERE lookup_key=?", (key,))
+            conn.commit()
+            kept += 1
+            continue
+
         save_result(conn, vendor, product, version, platform, {
             'eol_status': 'unknown', 'confidence': 0, 'source': 'none',
             'eol_date': '', 'latest_version': '', 'source_url': '',
@@ -1491,10 +1581,11 @@ def run_research(conn, max_items=200, delay_sec=0.5):
     conn.execute("""
         INSERT INTO s3c_agent_log (run_date, phase, items_in, items_out, api_calls, notes)
         VALUES (datetime('now'), 'research', ?, ?, ?, ?)
-    """, (len(items), resolved, api_calls, f"unknown={unknown}"))
+    """, (len(items), resolved, api_calls, f"unknown={unknown} kept={kept}"))
     conn.commit()
 
-    log.info("Research run complete: %d resolved, %d unknown, %d API calls", resolved, unknown, api_calls)
+    log.info("Research run complete: %d resolved, %d unknown, %d kept previous answer, %d API calls",
+             resolved, unknown, kept, api_calls)
 
 
 # ── Sync to IONOS ─────────────────────────────────────────────────────────────
@@ -1578,17 +1669,17 @@ def lookup_nvd(software_name: str, vendor: str = '', version: str = '') -> dict:
 def enrich_with_nvd(conn, max_items: int = 100):
     """
     Batch NVD CVE enrichment pass.
-    Processes rows where cve_checked_at IS NULL, oldest checked_at first.
+    Processes never-checked rows first, then those older than CVE_RECHECK_DAYS.
     Respects NVD rate limit: 6s between calls (no key) or 0.7s (with key).
     """
     rows = conn.execute("""
         SELECT id, software_name, vendor, version
         FROM s3c_reference
-        WHERE cve_checked_at IS NULL
+        WHERE (cve_checked_at IS NULL OR cve_checked_at < ?)
           AND eol_status != 'unknown'
-        ORDER BY hit_count DESC, checked_at ASC
+        ORDER BY cve_checked_at IS NOT NULL, cve_checked_at ASC, hit_count DESC
         LIMIT ?
-    """, (max_items,)).fetchall()
+    """, ((datetime.utcnow() - timedelta(days=CVE_RECHECK_DAYS)).isoformat(), max_items)).fetchall()
 
     if not rows:
         log.info("NVD enrich: no eligible rows (all checked or all unknown)")
@@ -1603,6 +1694,9 @@ def enrich_with_nvd(conn, max_items: int = 100):
 
     for i, row in enumerate(rows):
         result = lookup_nvd(row['software_name'], row['vendor'] or '', row['version'] or '')
+        if result['cve_count'] is None:   # API error — keep old counts, retry later
+            time.sleep(sleep_sec)
+            continue
         conn.execute("""
             UPDATE s3c_reference
             SET cve_count=?, cve_critical=?, cve_high=?, cve_medium=?, cve_low=?, cve_checked_at=?
@@ -1872,6 +1966,7 @@ def main():
     parser.add_argument('--sync',        action='store_true', help='Push DB to IONOS now')
     parser.add_argument('--sync-yaml',   action='store_true', help='Pull community YAML files from GitHub into reference DB')
     parser.add_argument('--nvd-enrich',  action='store_true', help='Enrich reference DB with NVD CVE counts')
+    parser.add_argument('--recheck',     action='store_true', help='Requeue expired reference rows (up to --max)')
     parser.add_argument('--max',         type=int, default=200, help='Max items per research run (also applies to --nvd-enrich)')
     parser.add_argument('--delay',       type=float, default=0.5, help='Seconds between Claude calls')
     parser.add_argument('--force',       action='store_true', help='Bypass cache (re-research all)')
@@ -1891,6 +1986,10 @@ def main():
 
     if args.import_csv:
         import_csv(conn, args.import_csv)
+        return
+
+    if args.recheck:
+        requeue_expired(conn, max_items=args.max)
         return
 
     if args.sync:

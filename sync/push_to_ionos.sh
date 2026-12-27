@@ -9,11 +9,11 @@
 #   IONOS_USER          — IONOS SFTP username
 #   IONOS_PASS          — IONOS SFTP password
 #   IONOS_REMOTE        — remote SFTP path (e.g. /clickandbuilds/.../svrt/db/)
-#   WP_ADMIN_TOKEN      — WordPress Bearer token for reference import API
-#   WP_PROCESS_SECRET   — queue secret for /admin/unknown-software endpoint
+#   WP_PROCESS_SECRET   — queue secret for the S3C import/unknown-software endpoints
 #
 # Optional:
-#   WP_BASE         — WordPress API base (default: https://askmcconnell.com/wp-json/s3c/v1)
+#   S3C_WP_BASE     — S3C API base (default: https://askmcconnell.com/wp-json/s3c/v1)
+#                     Do NOT use WP_BASE: it belongs to SCRRT, which shares this .env
 #   SLACK_WEBHOOK   — Slack webhook URL for notifications
 
 set -euo pipefail
@@ -173,61 +173,19 @@ else
 fi
 
 # ── Push resolved entries to WordPress REST API ────────────────────────────────
+# Authenticates with the queue secret in a header (no expiring login token).
+# A watermark file records the last fully successful push, so rows missed during
+# an outage are sent on the next good night. Failure never aborts the sync.
 
-WP_API="${WP_API:-https://askmcconnell.com/wp-json/s3c/v1/admin/reference/import}"
-WP_ADMIN_TOKEN="${WP_ADMIN_TOKEN:-}"
+S3C_WP_BASE="${S3C_WP_BASE:-https://askmcconnell.com/wp-json/s3c/v1}"
+export S3C_WP_BASE WP_PROCESS_SECRET="${WP_PROCESS_SECRET:-}"
 
-if [ -n "$WP_ADMIN_TOKEN" ]; then
-    log "Pushing reference data to WordPress API..."
-    python3 - "$DB_PATH" "$WP_API" "$WP_ADMIN_TOKEN" << 'WP_PY'
-import sys, json, sqlite3, urllib.request
-
-db_path, api_url, token = sys.argv[1], sys.argv[2], sys.argv[3]
-conn = sqlite3.connect(db_path)
-conn.row_factory = sqlite3.Row
-
-# Export only resolved (non-unknown) entries updated in the last 2 days
-# (includes rows recently NVD-enriched, which updates cve_checked_at not checked_at)
-rows = conn.execute("""
-    SELECT lookup_key, software_name, vendor, version, platform,
-           eol_status, eol_date, latest_version, latest_source_url,
-           confidence, source as ref_source, notes, checked_at, expires_at,
-           cve_count, cve_critical, cve_high, cve_medium, cve_low, cve_checked_at
-    FROM s3c_reference
-    WHERE eol_status != 'unknown'
-      AND (checked_at     >= datetime('now', '-2 days')
-        OR cve_checked_at >= datetime('now', '-2 days'))
-    ORDER BY hit_count DESC
-    LIMIT 2000
-""").fetchall()
-conn.close()
-
-if not rows:
-    print("No new/updated entries to push.")
-    sys.exit(0)
-
-payload = [dict(r) for r in rows]
-body    = json.dumps(payload).encode()
-req     = urllib.request.Request(api_url, data=body, headers={
-    'Content-Type':  'application/json',
-    'Authorization': f'Bearer {token}',
-})
-try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
-    print(f"WP import: {result.get('imported',0)} imported, {result.get('skipped',0)} skipped")
-except Exception as e:
-    print(f"WP import error: {e}")
-    sys.exit(1)
-WP_PY
-
-    if [ $? -eq 0 ]; then
-        log "✓ WordPress reference import complete"
-    else
-        log "⚠ WordPress import failed (files already synced via SFTP)"
-    fi
+log "Pushing reference data to WordPress API..."
+if python3 "$SCRIPT_DIR/wp_push.py" "$DB_PATH" "$BASE_DIR/db/last_wp_push.txt"; then
+    log "✓ WordPress reference import complete"
 else
-    log "WP_ADMIN_TOKEN not set — skipping WordPress API import"
+    log "⚠ WordPress import failed — will retry these rows next run"
+    notify_slack "⚠ WordPress import failed. Check Pi logs."
 fi
 
 DB_SIZE=$(du -sh "$DB_PATH" | cut -f1)
@@ -254,13 +212,11 @@ fi
 # IONOS has inventory rows where eol_status='unknown' (no match in reference DB).
 # We fetch those as a CSV so the Pi knows what to research next (two-way sync).
 
-WP_PROCESS_SECRET="${WP_PROCESS_SECRET:-}"
-WP_BASE="${WP_BASE:-https://askmcconnell.com/wp-json/s3c/v1}"
 UNKNOWN_CSV="$BASE_DIR/db/exports/ionos_unknown_software.csv"
 
 if [ -n "$WP_PROCESS_SECRET" ] && [ -f "$AGENT_SCRIPT" ]; then
     log "Fetching unknown software list from IONOS..."
-    UNKNOWN_URL="${WP_BASE}/admin/unknown-software?secret=${WP_PROCESS_SECRET}&limit=10000"
+    UNKNOWN_URL="${S3C_WP_BASE}/admin/unknown-software?secret=${WP_PROCESS_SECRET}&limit=10000"
 
     HTTP_CODE=$(curl -s -o "$UNKNOWN_CSV" -w "%{http_code}" \
         --max-time 60 \

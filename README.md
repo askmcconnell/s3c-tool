@@ -201,8 +201,8 @@ Create `/home/pi/.env`:
 ANTHROPIC_API_KEY=sk-ant-...
 NVD_API_KEY=<nvd-api-key>        # free at nvd.nist.gov/developers/request-an-api-key
 SVRT_QUEUE_SECRET=<queue-secret>
-WP_ADMIN_TOKEN=<admin-token>
-WP_BASE=https://yoursite.com/wp-json/s3c/v1
+WP_PROCESS_SECRET=<queue-secret>  # same value; authenticates the nightly import
+S3C_WP_BASE=https://yoursite.com/wp-json/s3c/v1
 IONOS_HOST=<sftp-host>
 IONOS_USER=<sftp-user>
 IONOS_PASS=<sftp-pass>
@@ -212,6 +212,7 @@ IONOS_REMOTE=/path/to/db/
 Add crontabs:
 ```
 0 */4 * * * flock -n /tmp/s3c_agent.lock bash -c 'cd ~/s3c && python3 agent/svrt_agent.py --max 500 >> logs/cron.log 2>&1'
+30 1 * * * cd ~/s3c && python3 agent/svrt_agent.py --recheck --max 300 >> logs/cron.log 2>&1
 0 */6 * * * flock -n /tmp/s3c_nvd.lock bash -c 'cd ~/s3c && python3 agent/svrt_agent.py --nvd-enrich --max 200 >> logs/nvd.log 2>&1'
 */5 * * * * curl -s "https://yoursite.com/wp-json/s3c/v1/process?secret=$SECRET" >> logs/wp_process.log 2>&1
 0 3 * * * cd ~/s3c && bash sync/push_to_ionos.sh >> logs/sync.log 2>&1
